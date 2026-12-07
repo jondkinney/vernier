@@ -401,6 +401,117 @@ fn primary_monitor_changed(current: &MonitorInfo, candidate: Option<&MonitorInfo
     })
 }
 
+/// The monitor to keep working on after the display list changed: the one in
+/// use while it is still connected, otherwise the primary, otherwise any.
+fn tracked_monitor(fresh: &[MonitorInfo], in_use: MonitorId) -> Option<MonitorInfo> {
+    fresh
+        .iter()
+        .find(|monitor| monitor.id == in_use)
+        .or_else(|| fresh.iter().find(|monitor| monitor.is_primary))
+        .or_else(|| fresh.first())
+        .cloned()
+}
+
+/// Held measurements and guides left on a screen Vernier has since moved
+/// away from.
+#[derive(Default)]
+struct ParkedContent {
+    held_rects: Vec<HeldRect>,
+    guides: Vec<Guide>,
+    stuck_measurements: Vec<StuckMeasurement>,
+}
+
+impl ParkedContent {
+    fn is_empty(&self) -> bool {
+        self.held_rects.is_empty() && self.guides.is_empty() && self.stuck_measurements.is_empty()
+    }
+}
+
+/// Content is positioned in its own screen's coordinates, so it cannot be
+/// carried to another screen. Leaving `from` parks what is on it under that
+/// screen's name; arriving at `to` brings back what was parked there.
+fn swap_parked_content(
+    parked: &mut std::collections::HashMap<String, ParkedContent>,
+    from: &str,
+    to: &str,
+    held_rects: &mut Vec<HeldRect>,
+    guides: &mut Vec<Guide>,
+    stuck_measurements: &mut Vec<StuckMeasurement>,
+) {
+    let arriving = parked.remove(to).unwrap_or_default();
+    let leaving = ParkedContent {
+        held_rects: std::mem::replace(held_rects, arriving.held_rects),
+        guides: std::mem::replace(guides, arriving.guides),
+        stuck_measurements: std::mem::replace(stuck_measurements, arriving.stuck_measurements),
+    };
+    if !leaving.is_empty() {
+        parked.insert(from.to_owned(), leaving);
+    }
+}
+
+/// The screen Vernier is working on, with what belongs to it.
+struct ActiveScreen<'a> {
+    monitor: &'a mut MonitorInfo,
+    overlay: &'a mut vernier_platform::OverlayHandle,
+    held_rects: &'a mut Vec<HeldRect>,
+    guides: &'a mut Vec<Guide>,
+    stuck_measurements: &'a mut Vec<StuckMeasurement>,
+    parked: &'a mut std::collections::HashMap<String, ParkedContent>,
+}
+
+/// Move to the screen the pointer is on, before a measurement starts there.
+/// Returns whether the screen changed.
+///
+/// Vernier has one overlay, on one screen at a time. Without this it stayed
+/// on the screen it started on, so a measurement begun on any other screen
+/// opened on the wrong one.
+fn follow_pointer_monitor(platform: &Arc<dyn Platform>, screen: ActiveScreen<'_>) -> bool {
+    let target = match platform.pointer_monitor() {
+        Ok(Some(id)) if id != screen.monitor.id => id,
+        Ok(_) => return false,
+        Err(error) => {
+            log::debug!("pointer monitor lookup failed: {error:#}");
+            return false;
+        }
+    };
+    let next = platform
+        .monitors()
+        .ok()
+        .and_then(|all| all.into_iter().find(|monitor| monitor.id == target));
+    let Some(next) = next else {
+        return false;
+    };
+    // Build the new overlay before giving up the old one, so a failure
+    // leaves Vernier working on the screen it was on.
+    let overlay = match platform.create_overlay(next.id) {
+        Ok(overlay) => overlay,
+        Err(error) => {
+            log::warn!("could not move the overlay to {}: {error:#}", next.name);
+            return false;
+        }
+    };
+    log::info!(
+        "following the pointer: {} -> {} ({}x{} scale={})",
+        screen.monitor.name,
+        next.name,
+        next.bounds.w,
+        next.bounds.h,
+        next.scale_factor
+    );
+    *screen.overlay = overlay;
+    swap_parked_content(
+        screen.parked,
+        &screen.monitor.name,
+        &next.name,
+        screen.held_rects,
+        screen.guides,
+        screen.stuck_measurements,
+    );
+    *screen.monitor = next;
+    set_primary_scale_factor(screen.monitor.scale_factor);
+    true
+}
+
 fn prepared_capture_needs_overlay_hide(
     mode: &InteractionMode,
     has_persisted_content: bool,
@@ -642,6 +753,109 @@ mod shell_api_tests {
             scale_factor: 1.5,
             is_primary: true,
         }
+    }
+
+    fn strip_monitor() -> MonitorInfo {
+        MonitorInfo {
+            id: MonitorId(8),
+            name: "DP-6".to_owned(),
+            bounds: vernier_platform::Rect::new(836, 1728, 1280, 360),
+            scale_factor: 2.0,
+            is_primary: false,
+        }
+    }
+
+    #[test]
+    fn display_changes_track_the_monitor_in_use_not_the_primary() {
+        let primary = primary_monitor();
+        let strip = strip_monitor();
+        let both = [primary.clone(), strip.clone()];
+        // Working on the second screen: a display poll must not pull the
+        // overlay back to the primary.
+        assert_eq!(tracked_monitor(&both, strip.id).unwrap().name, "DP-6");
+        assert!(!primary_monitor_changed(
+            &strip,
+            tracked_monitor(&both, strip.id).as_ref()
+        ));
+        // Its geometry changing is still noticed.
+        let mut resized = strip.clone();
+        resized.bounds.h = 720;
+        assert!(primary_monitor_changed(
+            &strip,
+            tracked_monitor(&[primary.clone(), resized], strip.id).as_ref()
+        ));
+        // Unplugged: fall back to the primary, then to whatever is left.
+        assert_eq!(
+            tracked_monitor(std::slice::from_ref(&primary), strip.id)
+                .unwrap()
+                .name,
+            "DP-2"
+        );
+        let mut other = strip_monitor();
+        other.id = MonitorId(9);
+        assert_eq!(
+            tracked_monitor(std::slice::from_ref(&other), strip.id)
+                .unwrap()
+                .id,
+            MonitorId(9)
+        );
+        assert!(tracked_monitor(&[], strip.id).is_none());
+    }
+
+    #[test]
+    fn held_content_stays_with_the_screen_it_was_made_on() {
+        let guide = |position| Guide {
+            axis: GuideAxis::Horizontal,
+            position,
+            color_alternate: false,
+            hovered: false,
+        };
+        let mut parked = std::collections::HashMap::new();
+        let mut held_rects: Vec<HeldRect> = Vec::new();
+        let mut guides = vec![guide(100), guide(200)];
+        let mut stuck: Vec<StuckMeasurement> = Vec::new();
+
+        // Leaving DP-2 for DP-6: its guides are parked, DP-6 starts clean.
+        swap_parked_content(
+            &mut parked,
+            "DP-2",
+            "DP-6",
+            &mut held_rects,
+            &mut guides,
+            &mut stuck,
+        );
+        assert!(guides.is_empty());
+        assert_eq!(parked["DP-2"].guides.len(), 2);
+
+        // A guide placed on DP-6, then back to DP-2: each screen has its own.
+        guides.push(guide(50));
+        swap_parked_content(
+            &mut parked,
+            "DP-6",
+            "DP-2",
+            &mut held_rects,
+            &mut guides,
+            &mut stuck,
+        );
+        assert_eq!(
+            guides.iter().map(|g| g.position).collect::<Vec<_>>(),
+            [100, 200]
+        );
+        assert_eq!(parked["DP-6"].guides[0].position, 50);
+        assert!(!parked.contains_key("DP-2"));
+
+        // Leaving a screen with nothing on it parks nothing.
+        guides.clear();
+        swap_parked_content(
+            &mut parked,
+            "DP-2",
+            "DP-6",
+            &mut held_rects,
+            &mut guides,
+            &mut stuck,
+        );
+        assert!(!parked.contains_key("DP-2"));
+        assert_eq!(guides[0].position, 50);
     }
 
     #[test]
@@ -1250,6 +1464,10 @@ fn run_daemon() -> Result<()> {
         );
     }
 
+    // The monitor Vernier is working on. It starts as the primary one and
+    // follows the pointer each time a measurement starts (see
+    // `follow_pointer_monitor`), so despite the name it is not always the
+    // primary.
     let mut primary = monitors
         .iter()
         .find(|m| m.is_primary)
@@ -1615,6 +1833,38 @@ fn run_daemon() -> Result<()> {
     let mut capture_worker: Option<CaptureWorker> = None;
     let mut companion_lease = CompanionLease::default();
     let mut prepared_activations = PreparedActivationStore::default();
+    let mut parked_content: std::collections::HashMap<String, ParkedContent> =
+        std::collections::HashMap::new();
+
+    // Run where a measurement is about to start from idle. A macro, not a
+    // closure, because the state it touches is borrowed again by the code
+    // around each use.
+    macro_rules! follow_pointer {
+        () => {
+            if matches!(mode, InteractionMode::Idle)
+                && follow_pointer_monitor(
+                    &platform,
+                    ActiveScreen {
+                        monitor: &mut primary,
+                        overlay: &mut overlay,
+                        held_rects: &mut held_rects,
+                        guides: &mut guides,
+                        stuck_measurements: &mut stuck_measurements,
+                        parked: &mut parked_content,
+                    },
+                )
+            {
+                // Everything below described the screen just left: a frame
+                // pinned for it, a selection among its guides, the last
+                // pointer position on it, and a rebuild owed to its overlay.
+                prepared_activations.invalidate();
+                nudge_selection = None;
+                last_selected_guide = None;
+                last_pointer_xy = None;
+                pending_overlay_rebuild = false;
+            }
+        };
+    }
 
     while let Ok(event) = combined_rx.recv() {
         match event {
@@ -1629,6 +1879,7 @@ fn run_daemon() -> Result<()> {
                 // leave us in a pending-guide limbo.
                 pending_guide = None;
                 pending_guide_shift_acked = false;
+                follow_pointer!();
                 toggle_measurement(
                     &mut MeasureSession {
                         mode: &mut mode,
@@ -1714,6 +1965,7 @@ fn run_daemon() -> Result<()> {
                 // toggle is the user's "get me out of any sub-mode".
                 pending_guide = None;
                 pending_guide_shift_acked = false;
+                follow_pointer!();
                 toggle_measurement(
                     &mut MeasureSession {
                         mode: &mut mode,
@@ -4235,6 +4487,7 @@ fn run_daemon() -> Result<()> {
                     // an in-progress interaction untouched.
                     pending_guide = None;
                     pending_guide_shift_acked = false;
+                    follow_pointer!();
                     toggle_measurement(
                         &mut MeasureSession {
                             mode: &mut mode,
@@ -4261,6 +4514,9 @@ fn run_daemon() -> Result<()> {
                 let response = if !matches!(mode, InteractionMode::Idle) {
                     "error: measurement mode is already active\n".to_owned()
                 } else {
+                    // The frame pinned here is the one the measurement will
+                    // use, so choose the screen now. Activation keeps it.
+                    follow_pointer!();
                     let has_persisted_content = !held_rects.is_empty()
                         || !guides.is_empty()
                         || !stuck_measurements.is_empty();
@@ -4846,11 +5102,7 @@ fn run_daemon() -> Result<()> {
                         continue;
                     }
                 };
-                let new_primary = fresh
-                    .iter()
-                    .find(|m| m.is_primary)
-                    .or_else(|| fresh.first())
-                    .cloned();
+                let new_primary = tracked_monitor(&fresh, primary.id);
                 let primary_changed = primary_monitor_changed(&primary, new_primary.as_ref());
                 if primary_changed {
                     // A pinned frame's output name, coordinate space, or pixel

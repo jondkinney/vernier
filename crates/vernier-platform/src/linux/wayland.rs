@@ -189,6 +189,21 @@ impl WaylandPlatform {
             .map_err(|e| PlatformError::Other(anyhow::anyhow!("event loop send: {e}")))
     }
 
+    /// The screen share's newest frame of `monitor`, or `None` when the
+    /// share cannot be shown to cover that monitor and it has to be captured
+    /// directly instead.
+    fn screencast_frame(
+        &self,
+        monitor: MonitorId,
+    ) -> Result<Option<super::screencast::CapturedFrame>> {
+        let monitors = self.monitors.lock().unwrap().clone();
+        match screencast_target(&monitors, monitor)? {
+            // One output: the share can only be of it.
+            None => self.screencast.latest_frame().map(Some),
+            Some(output) => self.screencast.latest_frame_of(output),
+        }
+    }
+
     fn native_frame_from_capture(
         &self,
         monitor: MonitorId,
@@ -290,6 +305,32 @@ fn expected_grim_dimensions(monitor: &MonitorInfo) -> Result<(u32, u32)> {
     ))
 }
 
+/// What the screen share's stream for `monitor` must look like, or `None`
+/// when `monitor` is the only output and no stream needs telling apart.
+fn screencast_target(
+    monitors: &[MonitorInfo],
+    monitor: MonitorId,
+) -> Result<Option<super::screencast::OutputMatch>> {
+    if monitors.len() < 2 {
+        return Ok(None);
+    }
+    let info = monitors
+        .iter()
+        .find(|candidate| candidate.id == monitor)
+        .ok_or(PlatformError::MonitorNotFound(monitor))?;
+    let pixels = expected_grim_dimensions(info)?;
+    let size_is_shared = monitors
+        .iter()
+        .filter(|other| other.id != monitor)
+        // An output whose size cannot be worked out might be the same size.
+        .any(|other| expected_grim_dimensions(other).map_or(true, |size| size == pixels));
+    Ok(Some(super::screencast::OutputMatch {
+        position: (info.bounds.x, info.bounds.y),
+        pixels,
+        size_is_shared,
+    }))
+}
+
 fn validate_grim_dimensions(frame: &NativeFrame, monitor: &MonitorInfo) -> Result<()> {
     let (expected_width, expected_height) = expected_grim_dimensions(monitor)?;
     if frame.width != expected_width || frame.height != expected_height {
@@ -344,13 +385,20 @@ impl Platform for WaylandPlatform {
         Ok(self.monitors.lock().unwrap().clone())
     }
 
+    fn pointer_monitor(&self) -> Result<Option<MonitorId>> {
+        let monitors = self.monitors.lock().unwrap().clone();
+        Ok(super::pointer_output::pointer_monitor(&monitors))
+    }
+
     fn focused_app(&self) -> Result<Option<AppIdentity>> {
         Ok(None)
     }
 
     fn capture_screen_native(&self, monitor: MonitorId) -> Result<NativeFrame> {
-        let captured = self.screencast.latest_frame()?;
-        self.native_frame_from_capture(monitor, captured)
+        match self.screencast_frame(monitor)? {
+            Some(captured) => self.native_frame_from_capture(monitor, captured),
+            None => self.capture_screen_native_synchronous(monitor),
+        }
     }
 
     fn capture_screen_native_synchronous(&self, monitor: MonitorId) -> Result<NativeFrame> {
@@ -367,7 +415,11 @@ impl Platform for WaylandPlatform {
     }
 
     fn capture_screen(&self, monitor: MonitorId) -> Result<Frame> {
-        let captured = self.screencast.latest_frame()?;
+        let Some(captured) = self.screencast_frame(monitor)? else {
+            return self
+                .capture_screen_native_synchronous(monitor)?
+                .to_rgba_frame();
+        };
         let pixels = to_rgba8(
             &captured.pixels,
             captured.stride,
@@ -2233,6 +2285,51 @@ mod synchronous_capture_tests {
             scale_factor,
             is_primary: true,
         }
+    }
+
+    #[test]
+    fn screencast_target_describes_one_of_several_monitors() {
+        let main = monitor(Rect::new(0, 0, 3072, 1728), 2.0);
+        let strip = MonitorInfo {
+            id: MonitorId(2),
+            name: "DP-6".to_owned(),
+            bounds: Rect::new(836, 1728, 1280, 360),
+            scale_factor: 2.0,
+            is_primary: false,
+        };
+        // A lone monitor needs no telling apart.
+        assert_eq!(
+            screencast_target(std::slice::from_ref(&main), MonitorId(1)).unwrap(),
+            None
+        );
+
+        let both = [main.clone(), strip.clone()];
+        assert_eq!(
+            screencast_target(&both, MonitorId(2)).unwrap(),
+            Some(crate::linux::screencast::OutputMatch {
+                position: (836, 1728),
+                pixels: (2560, 720),
+                size_is_shared: false,
+            })
+        );
+        assert!(matches!(
+            screencast_target(&both, MonitorId(9)),
+            Err(PlatformError::MonitorNotFound(MonitorId(9)))
+        ));
+
+        // A second monitor of the same pixel size, at a different scale.
+        let twin = MonitorInfo {
+            id: MonitorId(3),
+            name: "DP-7".to_owned(),
+            bounds: Rect::new(3072, 0, 6144, 3456),
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let target = screencast_target(&[main, strip, twin], MonitorId(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.pixels, (6144, 3456));
+        assert!(target.size_is_shared);
     }
 
     #[test]

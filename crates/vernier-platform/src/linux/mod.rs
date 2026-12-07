@@ -2,6 +2,7 @@
 
 pub mod chord_capture;
 pub(crate) mod hotkey;
+mod pointer_output;
 pub(crate) mod screencast;
 mod wayland;
 mod x11;

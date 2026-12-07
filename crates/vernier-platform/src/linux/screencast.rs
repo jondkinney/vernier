@@ -61,6 +61,47 @@ struct StreamInfo {
     stream_id: Option<String>,
 }
 
+/// What tells one output's stream apart from another's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputMatch {
+    /// The output's top-left corner in the compositor's layout.
+    pub position: (i32, i32),
+    /// The output's size in physical pixels, which is the size of a frame
+    /// of it.
+    pub pixels: (u32, u32),
+    /// Whether another connected output has the same pixel size.
+    pub size_is_shared: bool,
+}
+
+/// The streams that may show `output`, most likely first. Empty when none
+/// can be trusted to.
+///
+/// A frame's size is checked against the output separately, so this only
+/// has to settle what the size cannot. Stream positions do that when the
+/// portal reports a different one for each stream. A lone stream's position
+/// proves nothing (xdg-desktop-portal-hyprland reports `(0, 0)` for every
+/// output), so a lone stream is trusted only when the output's size is
+/// unique among the connected outputs.
+fn streams_for<'a>(streams: &'a [StreamInfo], output: &OutputMatch) -> Vec<&'a StreamInfo> {
+    let positions: Vec<(i32, i32)> = streams.iter().filter_map(|s| s.position).collect();
+    let positions_differ = streams.len() > 1
+        && positions.len() == streams.len()
+        && positions
+            .iter()
+            .enumerate()
+            .all(|(index, position)| !positions[..index].contains(position));
+    if positions_differ {
+        return streams
+            .iter()
+            .filter(|stream| stream.position == Some(output.position))
+            .collect();
+    }
+    if output.size_is_shared {
+        return Vec::new();
+    }
+    streams.iter().collect()
+}
+
 struct SessionState {
     streams: Vec<StreamInfo>,
     pipewire_fd: OwnedFd,
@@ -244,6 +285,26 @@ impl OnDemandCapture {
                         "screencast delivered no frame within {FIRST_FRAME_TIMEOUT:?}"
                     ))
                 })
+        })
+    }
+
+    /// The newest frame of one particular output, for when more than one is
+    /// connected. `Ok(None)` means the screen share does not cover that
+    /// output, or cannot be shown to: the user may have granted a different
+    /// one. The caller then captures the output another way, because a
+    /// frame of the wrong screen would be measured as if it were the right
+    /// one.
+    pub fn latest_frame_of(&self, output: OutputMatch) -> Result<Option<CapturedFrame>> {
+        self.session.with(CaptureService::open, |service| {
+            for stream in streams_for(&service.streams, &output) {
+                let Some(frame) = service.frames.latest(stream.node_id, FIRST_FRAME_TIMEOUT) else {
+                    continue;
+                };
+                if (frame.width, frame.height) == output.pixels {
+                    return Ok(Some(frame));
+                }
+            }
+            Ok(None)
         })
     }
 }
@@ -886,6 +947,72 @@ mod tests {
         assert_eq!(take_fifo_newest(Vec::<u8>::new()), None);
         assert_eq!(take_fifo_newest(vec![7]), Some((7, 0)));
         assert_eq!(take_fifo_newest(vec![1, 2, 3, 4]), Some((4, 3)));
+    }
+
+    fn stream(node_id: u32, position: Option<(i32, i32)>) -> StreamInfo {
+        StreamInfo {
+            node_id,
+            position,
+            size: None,
+            stream_id: None,
+        }
+    }
+
+    fn nodes(streams: Vec<&StreamInfo>) -> Vec<u32> {
+        streams.iter().map(|stream| stream.node_id).collect()
+    }
+
+    const STRIP: OutputMatch = OutputMatch {
+        position: (836, 1728),
+        pixels: (2560, 720),
+        size_is_shared: false,
+    };
+
+    #[test]
+    fn streams_with_distinct_positions_are_told_apart_by_position() {
+        let streams = [stream(10, Some((0, 0))), stream(11, Some((836, 1728)))];
+        assert_eq!(nodes(streams_for(&streams, &STRIP)), [11]);
+        // Position settles it even between outputs of the same size.
+        let twin = OutputMatch {
+            size_is_shared: true,
+            ..STRIP
+        };
+        assert_eq!(nodes(streams_for(&streams, &twin)), [11]);
+        // An output the share does not include has no stream.
+        let absent = OutputMatch {
+            position: (5000, 0),
+            ..STRIP
+        };
+        assert!(streams_for(&streams, &absent).is_empty());
+    }
+
+    #[test]
+    fn a_lone_stream_is_trusted_only_for_an_output_of_unique_size() {
+        // xdg-desktop-portal-hyprland reports (0, 0) whichever output was
+        // picked, so the position says nothing about which one it is.
+        let streams = [stream(10, Some((0, 0)))];
+        assert_eq!(nodes(streams_for(&streams, &STRIP)), [10]);
+        let twin = OutputMatch {
+            size_is_shared: true,
+            ..STRIP
+        };
+        assert!(streams_for(&streams, &twin).is_empty());
+    }
+
+    #[test]
+    fn positions_that_do_not_tell_streams_apart_are_ignored() {
+        // Two streams claiming the same corner, or one with no position:
+        // every stream stays a candidate and frame size decides.
+        let same = [stream(10, Some((0, 0))), stream(11, Some((0, 0)))];
+        assert_eq!(nodes(streams_for(&same, &STRIP)), [10, 11]);
+        let missing = [stream(10, Some((0, 0))), stream(11, None)];
+        assert_eq!(nodes(streams_for(&missing, &STRIP)), [10, 11]);
+        let twin = OutputMatch {
+            size_is_shared: true,
+            ..STRIP
+        };
+        assert!(streams_for(&same, &twin).is_empty());
+        assert!(streams_for(&[], &STRIP).is_empty());
     }
 
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
