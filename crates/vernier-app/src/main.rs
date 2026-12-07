@@ -5603,14 +5603,55 @@ fn hyprctl_cmd(instance: Option<&str>, args: &[&str]) -> std::io::Result<std::pr
     cmd.output()
 }
 
-/// True when a `hyprctl keyword` call was rejected because the active
-/// config uses Hyprland's newer (non-legacy) Lua parser, which only
-/// accepts dynamic edits through `hyprctl eval`. Hyprland answers such
-/// calls with `keyword can't work with non-legacy parsers. Use eval.`
-fn hyprctl_output_needs_lua_eval(out: &std::process::Output) -> bool {
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    text.contains("non-legacy") || text.contains("Use eval")
+/// True when hyprctl reports that it applied a command, which it does by
+/// answering `ok`. The exit status alone proves nothing: hyprctl also
+/// exits 0 for a request the running Hyprland rejects or doesn't know.
+/// A Hyprland whose config is Lua answers `keyword` that way — with
+/// `keyword can't work with non-legacy parsers. Use eval.` or, from
+/// 0.57, `unknown request` — so matching on the wording of the refusal
+/// breaks whenever it changes.
+fn hyprctl_applied(out: &std::process::Output) -> bool {
+    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok"
+}
+
+#[cfg(all(test, unix))]
+mod hyprctl_reply_tests {
+    use super::hyprctl_applied;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    fn reply(exit_code: i32, stdout: &str) -> Output {
+        Output {
+            // A raw wait status carries the exit code in its high byte.
+            status: ExitStatus::from_raw(exit_code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_an_ok_reply_counts_as_applied() {
+        assert!(hyprctl_applied(&reply(0, "ok\n")));
+    }
+
+    #[test]
+    fn a_refused_keyword_is_not_applied_even_though_hyprctl_exits_zero() {
+        // Hyprland 0.57 with a Lua config.
+        assert!(!hyprctl_applied(&reply(0, "unknown request\n")));
+        // Hyprland 0.56 with a Lua config.
+        assert!(!hyprctl_applied(&reply(
+            0,
+            "keyword can't work with non-legacy parsers. Use eval.\n"
+        )));
+    }
+
+    #[test]
+    fn a_failed_eval_is_not_applied() {
+        assert!(!hyprctl_applied(&reply(
+            7,
+            "error: attempt to call a nil value\n"
+        )));
+    }
 }
 
 /// Escape a string for embedding inside a Lua double-quoted literal.
@@ -5643,29 +5684,27 @@ fn register_hyprland_toggle_for(accel: &Accelerator, instance: Option<&str>) -> 
     let _ = hyprctl_cmd(instance, &["keyword", &unbind_arg]);
     let arg = format!("bind = {mods}, {key}, exec, {exe} toggle");
     match hyprctl_cmd(instance, &["keyword", &arg]) {
-        // Newer Hyprland whose config is Lua rejects `keyword` with
-        // "can't work with non-legacy parsers. Use eval." — but still
-        // *exits 0*, so this must be checked before the success arm.
-        // Register the bind through the `hl.bind` Lua API via
-        // `hyprctl eval` instead.
-        Ok(out) if hyprctl_output_needs_lua_eval(&out) => {
-            register_hyprland_toggle_via_eval(accel, &exe, instance)
-        }
-        Ok(out) if out.status.success() => {
+        Ok(out) if hyprctl_applied(&out) => {
             log::info!(
                 "hyprctl bind: {mods}, {key} → {exe} toggle ({})",
                 accel.to_string_key()
             );
             true
         }
+        // Not applied. A Hyprland whose config is Lua doesn't take
+        // `keyword`, so register the bind through the `hl.bind` Lua API
+        // via `hyprctl eval` instead.
         Ok(out) => {
-            log::warn!(
-                "hyprctl bind exit={:?} stdout={} stderr={}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            );
-            false
+            let registered = register_hyprland_toggle_via_eval(accel, &exe, instance);
+            if !registered {
+                log::warn!(
+                    "hyprctl keyword bind was not applied either: exit={:?} stdout={} stderr={}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+            registered
         }
         Err(e) => {
             log::warn!("hyprctl bind spawn: {e:#}");
@@ -5691,7 +5730,7 @@ fn register_hyprland_toggle_via_eval(
         c = lua_escape(&cmd),
     );
     match hyprctl_cmd(instance, &["eval", &lua]) {
-        Ok(out) if out.status.success() => {
+        Ok(out) if hyprctl_applied(&out) => {
             log::info!(
                 "hyprctl eval hl.bind: {keys} → {exe} toggle ({})",
                 accel.to_string_key()
@@ -5721,15 +5760,16 @@ fn unregister_hyprland_toggle(accel: &Accelerator) -> bool {
     let (mods, key) = accel_to_hyprland(accel);
     let arg = format!("unbind = {mods}, {key}");
     match hyprctl_cmd(None, &["keyword", &arg]) {
-        // Lua config: `keyword` is rejected, so drop the bind via the
-        // `hl.unbind` Lua API instead (mirrors the register path).
-        Ok(out) if hyprctl_output_needs_lua_eval(&out) => {
+        Ok(out) if hyprctl_applied(&out) => true,
+        // Not applied: with a Lua config `keyword` is refused, so drop
+        // the bind via the `hl.unbind` Lua API instead (mirrors the
+        // register path).
+        Ok(_) => {
             let keys = accel_to_hyprland_lua(accel);
             let lua = format!("hl.unbind(\"{}\")", lua_escape(&keys));
             let _ = hyprctl_cmd(None, &["eval", &lua]);
             true
         }
-        Ok(_) => true,
         Err(e) => {
             log::warn!("hyprctl unbind spawn: {e:#}");
             false
