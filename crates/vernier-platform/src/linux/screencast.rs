@@ -1,10 +1,16 @@
-//! ScreenCast portal — opens a session, returns the PipeWire remote FD and
-//! per-output PipeWire node IDs, then drives the PipeWire stream loop on a
-//! dedicated thread to keep a `latest_frame` map up to date.
+//! ScreenCast portal capture, opened on demand.
+//!
+//! A capture opens a portal session, connects a PipeWire stream to each
+//! output the portal grants, and keeps the latest frame per stream. Nothing
+//! is held while Vernier is idle: [`OnDemandCapture`] opens the session on
+//! the first frame request and closes it once no frame has been requested
+//! for [`IDLE_TIMEOUT`]. A session held for the daemon's whole lifetime
+//! makes the desktop report a screen share that never ends, and its cached
+//! frame goes stale as soon as the stream stops delivering.
 //!
 //! Persists the portal restore token to
-//! `$XDG_CONFIG_HOME/vernier/screencast.token` so subsequent runs don't
-//! prompt the user again.
+//! `$XDG_CONFIG_HOME/vernier/screencast.token` so only the first capture
+//! ever prompts the user.
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,13 +18,15 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
     StartCastOptions, Stream as PortalStream,
 };
+use ashpd::desktop::{PersistMode, Session};
 use ashpd::enumflags2::BitFlags;
 
 use pipewire as pw;
@@ -33,19 +41,30 @@ use pw::stream::StreamFlags;
 
 use crate::{PlatformError, Result};
 
+/// How long a session may go without a frame request before it is closed.
+/// A live capture loop polls many times a second, so this only elapses once
+/// capturing has actually stopped.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a newly opened session may take to deliver its first frame.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bound on the portal's `Close` call, so teardown can't hang on a portal
+/// that has stopped answering.
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone)]
-pub(crate) struct StreamInfo {
-    pub node_id: u32,
-    pub position: Option<(i32, i32)>,
-    pub size: Option<(i32, i32)>,
-    pub stream_id: Option<String>,
+struct StreamInfo {
+    node_id: u32,
+    position: Option<(i32, i32)>,
+    size: Option<(i32, i32)>,
+    stream_id: Option<String>,
 }
 
-pub(crate) struct SessionState {
-    pub streams: Vec<StreamInfo>,
-    pub pipewire_fd: OwnedFd,
-    #[allow(dead_code)] // consumed when we save the token
-    pub restore_token: Option<String>,
+struct SessionState {
+    streams: Vec<StreamInfo>,
+    pipewire_fd: OwnedFd,
+    restore_token: Option<String>,
 }
 
 /// One captured frame as the PipeWire stream most recently produced it.
@@ -68,61 +87,247 @@ fn take_fifo_newest<T>(mut ready: Vec<T>) -> Option<(T, usize)> {
     ready.pop().map(|newest| (newest, discarded))
 }
 
-/// Live capture service: owns the PipeWire main loop on a background thread
-/// and exposes the latest frame per portal stream node id.
-pub(crate) struct CaptureService {
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A lazily created value that is dropped once it has gone unused for
+/// `idle`. Creation, use and the idle drop are serialized, so at most one
+/// value is live at a time.
+struct IdleResource<T> {
+    slot: Arc<Mutex<IdleSlot<T>>>,
+    idle: Duration,
+}
+
+struct IdleSlot<T> {
+    value: Option<T>,
+    last_used: Instant,
+    /// Counts created values, so a reaper never drops a successor of the
+    /// value it was started for.
+    generation: u64,
+}
+
+impl<T: Send + 'static> IdleResource<T> {
+    fn new(idle: Duration) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(IdleSlot {
+                value: None,
+                last_used: Instant::now(),
+                generation: 0,
+            })),
+            idle,
+        }
+    }
+
+    /// Run `use_value` on the value, creating it with `create` first when
+    /// none is live. An error from `use_value` discards the value, so the
+    /// next call starts from a fresh one instead of reusing a broken one.
+    fn with<R>(
+        &self,
+        create: impl FnOnce() -> Result<T>,
+        use_value: impl FnOnce(&T) -> Result<R>,
+    ) -> Result<R> {
+        let mut slot = lock(&self.slot);
+        let value = match slot.value.take() {
+            Some(value) => value,
+            None => {
+                let value = create()?;
+                slot.generation += 1;
+                let reaper = thread::Builder::new().name("vernier-idle-reaper".into());
+                let (weak, generation, idle) =
+                    (Arc::downgrade(&self.slot), slot.generation, self.idle);
+                if let Err(e) = reaper.spawn(move || reap_when_idle(weak, generation, idle)) {
+                    // Without a reaper the value would never be released.
+                    drop(slot);
+                    return Err(PlatformError::Other(anyhow::anyhow!(
+                        "spawn idle reaper: {e}"
+                    )));
+                }
+                value
+            }
+        };
+        let result = use_value(&value);
+        slot.last_used = Instant::now();
+        if result.is_ok() {
+            slot.value = Some(value);
+        } else {
+            // Dropping the value may block on its teardown; don't make
+            // other callers wait behind the lock for that.
+            drop(slot);
+            drop(value);
+        }
+        result
+    }
+}
+
+/// Drop generation `generation`'s value once it has been unused for `idle`.
+/// Holds the slot only weakly, so it never keeps an abandoned value alive.
+fn reap_when_idle<T>(weak: Weak<Mutex<IdleSlot<T>>>, generation: u64, idle: Duration) {
+    loop {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        let mut slot = lock(&shared);
+        if slot.generation != generation || slot.value.is_none() {
+            return;
+        }
+        let remaining = idle.saturating_sub(slot.last_used.elapsed());
+        if remaining.is_zero() {
+            let expired = slot.value.take();
+            // As in `with`: tear down outside the lock.
+            drop(slot);
+            drop(expired);
+            return;
+        }
+        drop(slot);
+        drop(shared);
+        thread::sleep(remaining);
+    }
+}
+
+/// Latest frame per stream node, with a signal for callers waiting on the
+/// first frame of a newly opened session.
+#[derive(Default)]
+struct FrameStore {
+    frames: Mutex<HashMap<u32, CapturedFrame>>,
+    arrived: Condvar,
+}
+
+impl FrameStore {
+    fn publish(&self, node_id: u32, frame: CapturedFrame) {
+        lock(&self.frames).insert(node_id, frame);
+        self.arrived.notify_all();
+    }
+
+    /// The newest frame from `node_id`, waiting up to `timeout` for one if
+    /// the stream hasn't produced any yet.
+    fn latest(&self, node_id: u32, timeout: Duration) -> Option<CapturedFrame> {
+        let (frames, _) = self
+            .arrived
+            .wait_timeout_while(lock(&self.frames), timeout, |frames| {
+                !frames.contains_key(&node_id)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        frames.get(&node_id).cloned()
+    }
+}
+
+/// Screen capture through the ScreenCast portal that holds a session only
+/// while frames are being requested.
+pub(crate) struct OnDemandCapture {
+    session: IdleResource<CaptureService>,
+}
+
+impl OnDemandCapture {
+    pub fn new() -> Self {
+        Self {
+            session: IdleResource::new(IDLE_TIMEOUT),
+        }
+    }
+
+    /// The newest frame of the captured output. Opens a session first when
+    /// none is live, which blocks for the portal handshake and the first
+    /// frame — and, the first time ever, for the user's consent.
+    pub fn latest_frame(&self) -> Result<CapturedFrame> {
+        self.session.with(CaptureService::open, |service| {
+            // First-stream mapping: portal-side stream order matches the
+            // monitor order the user picked in the consent dialog.
+            // Multi-monitor proper mapping is a milestone-3 refinement.
+            let stream = service.streams.first().ok_or_else(|| {
+                PlatformError::Other(anyhow::anyhow!("screencast has no streams"))
+            })?;
+            service
+                .frames
+                .latest(stream.node_id, FIRST_FRAME_TIMEOUT)
+                .ok_or_else(|| {
+                    PlatformError::Other(anyhow::anyhow!(
+                        "screencast delivered no frame within {FIRST_FRAME_TIMEOUT:?}"
+                    ))
+                })
+        })
+    }
+}
+
+/// One live capture: a portal session plus the PipeWire loop reading its
+/// streams on a background thread. Dropping it stops the loop and closes
+/// the session.
+struct CaptureService {
     streams: Vec<StreamInfo>,
-    frames: Arc<Mutex<HashMap<u32, CapturedFrame>>>,
+    frames: Arc<FrameStore>,
+    pipewire_quit: pw::channel::Sender<()>,
+    pipewire_thread: Option<JoinHandle<()>>,
+    // Dropped after `Drop::drop` has stopped the PipeWire loop: the streams
+    // must be gone before the session that feeds them is closed.
+    _portal: PortalSession,
 }
 
 impl CaptureService {
-    pub fn streams(&self) -> &[StreamInfo] {
-        &self.streams
-    }
+    /// Open a portal session and start streaming every output it grants.
+    /// Returns once the PipeWire thread has connected its streams, or with
+    /// the error that stopped it.
+    fn open() -> Result<Self> {
+        let (portal, state) = PortalSession::open()?;
+        log::info!(
+            "screencast: portal session ready — {} stream(s)",
+            state.streams.len()
+        );
+        for s in &state.streams {
+            log::info!(
+                "  stream node_id={} pos={:?} size={:?} id={:?}",
+                s.node_id,
+                s.position,
+                s.size,
+                s.stream_id
+            );
+        }
 
-    pub fn latest_frame(&self, node_id: u32) -> Option<CapturedFrame> {
-        self.frames.lock().ok()?.get(&node_id).cloned()
+        let frames = Arc::new(FrameStore::default());
+        let (pipewire_quit, quit_rx) = pw::channel::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let pipewire_thread = thread::Builder::new()
+            .name("vernier-pipewire".into())
+            .spawn({
+                let streams = state.streams.clone();
+                let frames = frames.clone();
+                let fd = state.pipewire_fd;
+                move || {
+                    if let Err(e) = run_pipewire(fd, streams, frames, quit_rx, &ready_tx) {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| PlatformError::Other(anyhow::anyhow!("spawn pipewire thread: {e}")))?;
+
+        // Built before the ready check so an init failure is torn down by
+        // `Drop` like any other service.
+        let service = Self {
+            streams: state.streams,
+            frames,
+            pipewire_quit,
+            pipewire_thread: Some(pipewire_thread),
+            _portal: portal,
+        };
+        ready_rx
+            .recv()
+            .map_err(|_| PlatformError::Other(anyhow::anyhow!("pipewire init failed")))??;
+        Ok(service)
     }
 }
 
-/// Spawn the PipeWire thread, connect with `state.pipewire_fd`, and start
-/// streaming each output. Returns once the thread has reported back via the
-/// ready channel — either with the live service or a fatal init error.
-pub(crate) fn start_capture(state: SessionState) -> Result<CaptureService> {
-    let frames: Arc<Mutex<HashMap<u32, CapturedFrame>>> = Arc::new(Mutex::new(HashMap::new()));
-    let frames_for_thread = frames.clone();
-    let streams = state.streams.clone();
-    let streams_for_thread = state.streams.clone();
-    let fd = state.pipewire_fd;
-
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-    let ready_tx_for_thread = ready_tx.clone();
-
-    std::thread::Builder::new()
-        .name("vernier-pipewire".into())
-        .spawn(move || {
-            if let Err(e) = run_pipewire(
-                fd,
-                streams_for_thread,
-                frames_for_thread,
-                ready_tx_for_thread.clone(),
-            ) {
-                let _ = ready_tx_for_thread.send(Err(e));
-            }
-        })
-        .map_err(|e| PlatformError::Other(anyhow::anyhow!("spawn pipewire thread: {e}")))?;
-
-    ready_rx
-        .recv()
-        .map_err(|_| PlatformError::Other(anyhow::anyhow!("pipewire init failed")))??;
-
-    Ok(CaptureService { streams, frames })
+impl Drop for CaptureService {
+    fn drop(&mut self) {
+        // A send error means the loop has already gone away.
+        let _ = self.pipewire_quit.send(());
+        if let Some(thread) = self.pipewire_thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 struct StreamUserData {
     node_id: u32,
     format: VideoInfoRaw,
-    frames: Arc<Mutex<HashMap<u32, CapturedFrame>>>,
+    frames: Arc<FrameStore>,
     frame_count: u64,
     process_calls: u64,
 }
@@ -130,8 +335,9 @@ struct StreamUserData {
 fn run_pipewire(
     fd: OwnedFd,
     streams_meta: Vec<StreamInfo>,
-    frames: Arc<Mutex<HashMap<u32, CapturedFrame>>>,
-    ready_tx: SyncSender<Result<()>>,
+    frames: Arc<FrameStore>,
+    quit_rx: pw::channel::Receiver<()>,
+    ready_tx: &SyncSender<Result<()>>,
 ) -> Result<()> {
     pw::init();
 
@@ -142,6 +348,11 @@ fn run_pipewire(
     let core = context
         .connect_fd_rc(fd, None)
         .map_err(|e| PlatformError::Other(anyhow::anyhow!("pw connect_fd: {e}")))?;
+
+    let _quit = quit_rx.attach(mainloop.loop_(), {
+        let mainloop = mainloop.clone();
+        move |()| mainloop.quit()
+    });
 
     // Keep streams + listeners alive for the lifetime of the loop. Drop = unsubscribe.
     let mut keep_alive: Vec<(
@@ -160,13 +371,20 @@ fn run_pipewire(
     );
 
     mainloop.run();
+
+    // Unhook each listener before destroying the stream it is hooked into.
+    for (stream, listener) in keep_alive {
+        drop(listener);
+        drop(stream);
+    }
+    log::info!("pipewire: main loop stopped");
     Ok(())
 }
 
 fn create_stream(
     core: pw::core::CoreRc,
     node_id: u32,
-    frames: Arc<Mutex<HashMap<u32, CapturedFrame>>>,
+    frames: Arc<FrameStore>,
 ) -> Result<(
     pw::stream::StreamRc,
     pw::stream::StreamListener<StreamUserData>,
@@ -341,9 +559,7 @@ fn create_stream(
                     ud.node_id, frame.width, frame.height, size, frame.format
                 );
             }
-            if let Ok(mut frames) = ud.frames.lock() {
-                frames.insert(ud.node_id, frame);
-            }
+            ud.frames.publish(ud.node_id, frame);
         })
         .register()
         .map_err(|e| PlatformError::Other(anyhow::anyhow!("register listener: {e}")))?;
@@ -427,42 +643,137 @@ fn build_format_pod() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Run the portal handshake on a fresh tokio runtime. Blocks the calling
-/// thread until the user consents (or denies). On success, persists the
-/// restore token so the next session is silent.
-pub(crate) fn open_session_blocking() -> Result<SessionState> {
-    let prev_token = load_token();
-    log::info!(
-        "screencast: opening portal session (restore_token: {})",
-        if prev_token.is_some() { "yes" } else { "no" }
-    );
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| PlatformError::Other(anyhow::anyhow!("tokio runtime: {e}")))?;
-    let result = runtime.block_on(open_session_async(prev_token))?;
-
-    // Guard against empty strings so we don't blow away a previously
-    // good token if xdph or ashpd hands back `Some("")` on a degenerate
-    // path. `load_token()` already treats empty as None.
-    if let Some(token) = result.restore_token.as_deref().filter(|t| !t.is_empty()) {
-        if let Err(e) = save_token(token) {
-            log::warn!("screencast: could not persist restore token: {e}");
-        } else {
-            log::info!(
-                "screencast: persisted restore token at {}",
-                token_path_display()
-            );
-        }
-    }
-    Ok(result)
+/// The portal side of a capture: a thread that performs the handshake and
+/// then keeps the session open until this handle is dropped.
+struct PortalSession {
+    close: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
-async fn open_session_async(prev_token: Option<String>) -> Result<SessionState> {
-    let proxy = Screencast::new().await.map_err(|e| PlatformError::Portal {
-        reason: format!("create screencast proxy: {e}"),
-    })?;
+impl PortalSession {
+    /// Open a session and start the cast. Blocks the calling thread until
+    /// the user consents (or denies); with a saved restore token there is
+    /// no prompt. On success, persists the new restore token so the next
+    /// session is silent too.
+    fn open() -> Result<(Self, SessionState)> {
+        let prev_token = load_token();
+        log::info!(
+            "screencast: opening portal session (restore_token: {})",
+            if prev_token.is_some() { "yes" } else { "no" }
+        );
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<SessionState>>(1);
+        let thread = thread::Builder::new()
+            .name("vernier-screencast".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(PlatformError::Other(anyhow::anyhow!(
+                            "tokio runtime: {e}"
+                        ))));
+                        return;
+                    }
+                };
+                runtime.block_on(run_session(prev_token, ready_tx, close_rx));
+            })
+            .map_err(|e| PlatformError::Other(anyhow::anyhow!("spawn screencast thread: {e}")))?;
+
+        // From here an early return drops `session`, which waits for the
+        // thread to close whatever it managed to open.
+        let session = Self {
+            close: Some(close_tx),
+            thread: Some(thread),
+        };
+        let state = ready_rx.recv().map_err(|_| {
+            PlatformError::Other(anyhow::anyhow!("screencast thread exited before opening"))
+        })??;
+
+        // Guard against empty strings so we don't blow away a previously
+        // good token if xdph or ashpd hands back `Some("")` on a degenerate
+        // path. `load_token()` already treats empty as None.
+        if let Some(token) = state.restore_token.as_deref().filter(|t| !t.is_empty()) {
+            if let Err(e) = save_token(token) {
+                log::warn!("screencast: could not persist restore token: {e}");
+            } else {
+                log::info!(
+                    "screencast: persisted restore token at {}",
+                    token_path_display()
+                );
+            }
+        }
+        Ok((session, state))
+    }
+}
+
+impl Drop for PortalSession {
+    fn drop(&mut self) {
+        // A send error means the thread has already finished.
+        if let Some(close) = self.close.take() {
+            let _ = close.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Open a portal session, report it through `ready_tx`, hold it until
+/// `close_rx` fires, then close it.
+async fn run_session(
+    prev_token: Option<String>,
+    ready_tx: SyncSender<Result<SessionState>>,
+    close_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    let (proxy, session) = match create_session().await {
+        Ok(created) => created,
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+    };
+
+    match start_cast(&proxy, &session, prev_token).await {
+        Ok(state) => {
+            let _ = ready_tx.send(Ok(state));
+            // Also resolves if the owning handle goes away without sending.
+            let _ = close_rx.await;
+        }
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+        }
+    }
+
+    // A cast that failed to start still left a session object on the
+    // portal, so close in both cases.
+    match tokio::time::timeout(SESSION_CLOSE_TIMEOUT, session.close()).await {
+        Ok(Ok(())) => log::info!("screencast: portal session closed"),
+        Ok(Err(e)) => log::warn!("screencast: closing portal session failed: {e}"),
+        Err(_) => log::warn!("screencast: closing portal session timed out"),
+    }
+}
+
+async fn create_session() -> Result<(Screencast, Session<Screencast>)> {
+    // A connection of our own rather than ashpd's process-wide one: it is
+    // driven by this thread's runtime for exactly as long as the session
+    // lives, and dropping it ends the session even if `Close` fails.
+    let connection =
+        ashpd::zbus::Connection::session()
+            .await
+            .map_err(|e| PlatformError::Portal {
+                reason: format!("connect to session bus: {e}"),
+            })?;
+
+    let proxy =
+        Screencast::with_connection(connection)
+            .await
+            .map_err(|e| PlatformError::Portal {
+                reason: format!("create screencast proxy: {e}"),
+            })?;
 
     let session = proxy
         .create_session(Default::default())
@@ -471,6 +782,14 @@ async fn open_session_async(prev_token: Option<String>) -> Result<SessionState> 
             reason: format!("create session: {e}"),
         })?;
 
+    Ok((proxy, session))
+}
+
+async fn start_cast(
+    proxy: &Screencast,
+    session: &Session<Screencast>,
+    prev_token: Option<String>,
+) -> Result<SessionState> {
     let mut select_opts = SelectSourcesOptions::default()
         .set_sources(BitFlags::from_flag(SourceType::Monitor))
         .set_multiple(true)
@@ -483,7 +802,7 @@ async fn open_session_async(prev_token: Option<String>) -> Result<SessionState> 
         select_opts = select_opts.set_restore_token(t);
     }
     proxy
-        .select_sources(&session, select_opts)
+        .select_sources(session, select_opts)
         .await
         .map_err(|e| PlatformError::Portal {
             reason: format!("select_sources: {e}"),
@@ -494,7 +813,7 @@ async fn open_session_async(prev_token: Option<String>) -> Result<SessionState> 
         })?;
 
     let started = proxy
-        .start(&session, None, StartCastOptions::default())
+        .start(session, None, StartCastOptions::default())
         .await
         .map_err(|e| PlatformError::Portal {
             reason: format!("start: {e}"),
@@ -505,7 +824,7 @@ async fn open_session_async(prev_token: Option<String>) -> Result<SessionState> 
         })?;
 
     let pipewire_fd = proxy
-        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+        .open_pipe_wire_remote(session, OpenPipeWireRemoteOptions::default())
         .await
         .map_err(|e| PlatformError::Portal {
             reason: format!("open_pipe_wire_remote: {e}"),
@@ -567,5 +886,157 @@ mod tests {
         assert_eq!(take_fifo_newest(Vec::<u8>::new()), None);
         assert_eq!(take_fifo_newest(vec![7]), Some((7, 0)));
         assert_eq!(take_fifo_newest(vec![1, 2, 3, 4]), Some((4, 3)));
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// An idle timeout no test run will reach.
+    const NEVER_IDLE: Duration = Duration::from_secs(3600);
+
+    #[derive(Default)]
+    struct Tally {
+        created: AtomicUsize,
+        dropped: AtomicUsize,
+    }
+
+    struct Tracked(Arc<Tally>);
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.0.dropped.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn tracked(tally: &Arc<Tally>) -> Result<Tracked> {
+        tally.created.fetch_add(1, SeqCst);
+        Ok(Tracked(tally.clone()))
+    }
+
+    fn failure() -> PlatformError {
+        PlatformError::Other(anyhow::anyhow!("test failure"))
+    }
+
+    /// Drops made by the reaper land on its own thread, so poll for them.
+    fn wait_for_drops(tally: &Tally, count: usize) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tally.dropped.load(SeqCst) < count {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    #[test]
+    fn idle_resource_reuses_a_live_value() {
+        let tally = Arc::new(Tally::default());
+        let resource = IdleResource::new(NEVER_IDLE);
+        for _ in 0..3 {
+            resource
+                .with(|| tracked(&tally), |_| Ok(()))
+                .expect("use succeeds");
+        }
+        assert_eq!(tally.created.load(SeqCst), 1);
+        assert_eq!(tally.dropped.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn idle_resource_drops_an_idle_value_and_recreates_it_on_next_use() {
+        let tally = Arc::new(Tally::default());
+        let resource = IdleResource::new(Duration::from_millis(20));
+        resource
+            .with(|| tracked(&tally), |_| Ok(()))
+            .expect("first use succeeds");
+        assert!(wait_for_drops(&tally, 1), "idle value was never dropped");
+
+        resource
+            .with(|| tracked(&tally), |_| Ok(()))
+            .expect("second use succeeds");
+        assert_eq!(tally.created.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn idle_resource_discards_the_value_when_its_use_fails() {
+        let tally = Arc::new(Tally::default());
+        let resource = IdleResource::new(NEVER_IDLE);
+        let failed: Result<()> = resource.with(|| tracked(&tally), |_| Err(failure()));
+        assert!(failed.is_err());
+        assert_eq!(tally.dropped.load(SeqCst), 1);
+
+        resource
+            .with(|| tracked(&tally), |_| Ok(()))
+            .expect("use after a failure succeeds");
+        assert_eq!(tally.created.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn idle_resource_reports_a_failed_creation_and_retries() {
+        let tally = Arc::new(Tally::default());
+        let resource = IdleResource::<Tracked>::new(NEVER_IDLE);
+        assert!(resource.with(|| Err(failure()), |_| Ok(())).is_err());
+
+        resource
+            .with(|| tracked(&tally), |_| Ok(()))
+            .expect("use after a failed creation succeeds");
+        assert_eq!(tally.created.load(SeqCst), 1);
+        assert_eq!(tally.dropped.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn idle_resource_releases_its_value_when_dropped() {
+        let tally = Arc::new(Tally::default());
+        let resource = IdleResource::new(NEVER_IDLE);
+        resource
+            .with(|| tracked(&tally), |_| Ok(()))
+            .expect("use succeeds");
+        drop(resource);
+        assert!(
+            wait_for_drops(&tally, 1),
+            "reaper kept the value alive after its owner was dropped"
+        );
+    }
+
+    fn frame(marker: u8) -> CapturedFrame {
+        CapturedFrame {
+            width: 1,
+            height: 1,
+            stride: 4,
+            format: VideoFormat::BGRA,
+            pixels: vec![marker; 4],
+        }
+    }
+
+    #[test]
+    fn frame_store_waits_for_the_first_frame() {
+        let store = Arc::new(FrameStore::default());
+        let publisher = thread::spawn({
+            let store = store.clone();
+            move || {
+                thread::sleep(Duration::from_millis(20));
+                store.publish(7, frame(1));
+            }
+        });
+        let first = store
+            .latest(7, Duration::from_secs(5))
+            .expect("frame arrives within the timeout");
+        assert_eq!(first.pixels, vec![1; 4]);
+        publisher.join().expect("publisher thread");
+    }
+
+    #[test]
+    fn frame_store_returns_the_newest_frame_without_waiting() {
+        let store = FrameStore::default();
+        store.publish(7, frame(1));
+        store.publish(7, frame(2));
+        let newest = store.latest(7, Duration::ZERO).expect("frame is cached");
+        assert_eq!(newest.pixels, vec![2; 4]);
+    }
+
+    #[test]
+    fn frame_store_gives_up_when_the_stream_stays_silent() {
+        let store = FrameStore::default();
+        store.publish(8, frame(1));
+        assert!(store.latest(7, Duration::from_millis(10)).is_none());
     }
 }
