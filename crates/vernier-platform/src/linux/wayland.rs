@@ -1181,6 +1181,7 @@ impl WaylandState {
     }
 
     fn set_overlay_system_pointer(&mut self, key: OverlayKey, kind: SystemPointerKind) {
+        log::debug!("system pointer over overlay {key:?}: {kind:?}");
         self.overlay_pointer_kind.insert(key, kind);
         if let Some((pointer, serial)) = self.last_pointer_enter.clone() {
             self.apply_pointer_kind(&pointer, serial, kind);
@@ -1548,6 +1549,9 @@ impl PointerHandler for WaylandState {
                     } else {
                         SystemPointerKind::Default
                     });
+                log::debug!(
+                    "pointer entered overlay {overlay_key:?} (capturing={capturing}): system pointer {kind:?}"
+                );
                 self.apply_pointer_kind(pointer, serial, kind);
             }
             let (x, y) = ev.position;

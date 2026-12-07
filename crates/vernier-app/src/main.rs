@@ -457,6 +457,33 @@ struct ActiveScreen<'a> {
     guides: &'a mut Vec<Guide>,
     stuck_measurements: &'a mut Vec<StuckMeasurement>,
     parked: &'a mut std::collections::HashMap<String, ParkedContent>,
+    pointer: OverlayPointerMemory<'a>,
+}
+
+/// What the app last asked of the overlay about the system pointer: whether
+/// to show it, and whether as a pointing hand. Kept so the overlay is only
+/// asked when the answer changes.
+struct OverlayPointerMemory<'a> {
+    system_pointer_visible: &'a mut bool,
+    pointing_hand_cursor: &'a mut bool,
+}
+
+/// Put a newly made overlay in place of the one in use.
+///
+/// The pointer memory is about one surface. A new surface has been asked
+/// nothing, and hides the system pointer once it takes input, so the memory
+/// starts over with it. Carried across, a pointer left showing (measurement
+/// ended with it inside a held rectangle) still reads as showing: nothing asks
+/// for it again, and it stays hidden inside every rectangle on the new
+/// overlay, where Vernier draws no pointer of its own.
+fn replace_overlay(
+    current: &mut vernier_platform::OverlayHandle,
+    fresh: vernier_platform::OverlayHandle,
+    pointer: OverlayPointerMemory<'_>,
+) {
+    *current = fresh;
+    *pointer.system_pointer_visible = false;
+    *pointer.pointing_hand_cursor = false;
 }
 
 /// Move to the screen the pointer is on, before a measurement starts there.
@@ -498,7 +525,7 @@ fn follow_pointer_monitor(platform: &Arc<dyn Platform>, screen: ActiveScreen<'_>
         next.bounds.h,
         next.scale_factor
     );
-    *screen.overlay = overlay;
+    replace_overlay(screen.overlay, overlay, screen.pointer);
     swap_parked_content(
         screen.parked,
         &screen.monitor.name,
@@ -856,6 +883,73 @@ mod shell_api_tests {
         );
         assert!(!parked.contains_key("DP-2"));
         assert_eq!(guides[0].position, 50);
+    }
+
+    /// An overlay that records what it is asked about the system pointer.
+    struct RecordingOverlay {
+        asked_to_show_pointer: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl vernier_platform::OverlayOps for RecordingOverlay {
+        fn show(&mut self) {}
+        fn hide(&mut self) {}
+        fn toggle(&mut self) {}
+        fn is_visible(&self) -> bool {
+            false
+        }
+        fn monitor(&self) -> MonitorId {
+            MonitorId(7)
+        }
+        fn set_tint(&mut self, _: PlatColor) {}
+        fn set_input_capturing(&mut self, _: bool) {}
+        fn set_hud(&mut self, _: Option<Hud>) {}
+        fn set_system_pointer_visible(&mut self, visible: bool) {
+            self.asked_to_show_pointer.lock().unwrap().push(visible);
+        }
+        fn confine_pointer(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+        fn release_pointer_confine(&mut self) {}
+    }
+
+    fn recording_overlay() -> (
+        vernier_platform::OverlayHandle,
+        Arc<std::sync::Mutex<Vec<bool>>>,
+    ) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let overlay = vernier_platform::OverlayHandle::from_backend(RecordingOverlay {
+            asked_to_show_pointer: asked.clone(),
+        });
+        (overlay, asked)
+    }
+
+    #[test]
+    fn a_new_overlay_is_asked_again_to_show_the_pointer() {
+        let (mut overlay, asked_of_old) = recording_overlay();
+        // Measurement ended with the pointer inside a held rectangle, so the
+        // old overlay was last asked to show it, as a pointing hand.
+        overlay.set_system_pointer_visible(true);
+        let mut system_pointer_visible = true;
+        let mut pointing_hand_cursor = true;
+
+        let (fresh, asked_of_new) = recording_overlay();
+        replace_overlay(
+            &mut overlay,
+            fresh,
+            OverlayPointerMemory {
+                system_pointer_visible: &mut system_pointer_visible,
+                pointing_hand_cursor: &mut pointing_hand_cursor,
+            },
+        );
+        assert!(!system_pointer_visible);
+        assert!(!pointing_hand_cursor);
+
+        // The pointer is inside a rectangle on the new overlay. The main loop
+        // asks only when the answer changes, and now it does.
+        let want = true;
+        if want != system_pointer_visible {
+            overlay.set_system_pointer_visible(want);
+        }
+        assert_eq!(*asked_of_new.lock().unwrap(), [true]);
+        assert_eq!(*asked_of_old.lock().unwrap(), [true]);
     }
 
     #[test]
@@ -1851,6 +1945,10 @@ fn run_daemon() -> Result<()> {
                         guides: &mut guides,
                         stuck_measurements: &mut stuck_measurements,
                         parked: &mut parked_content,
+                        pointer: OverlayPointerMemory {
+                            system_pointer_visible: &mut system_pointer_visible,
+                            pointing_hand_cursor: &mut pointing_hand_cursor,
+                        },
                     },
                 )
             {
@@ -5087,7 +5185,14 @@ fn run_daemon() -> Result<()> {
                 if pending_overlay_rebuild && matches!(mode, InteractionMode::Idle) {
                     match platform.create_overlay(primary.id) {
                         Ok(o) => {
-                            overlay = o;
+                            replace_overlay(
+                                &mut overlay,
+                                o,
+                                OverlayPointerMemory {
+                                    system_pointer_visible: &mut system_pointer_visible,
+                                    pointing_hand_cursor: &mut pointing_hand_cursor,
+                                },
+                            );
                             pending_overlay_rebuild = false;
                             log::info!("display change: overlay rebuilt post-measurement");
                         }
@@ -5134,7 +5239,14 @@ fn run_daemon() -> Result<()> {
                             // Idle: rebuild now — the new surface picks
                             // up the fresh buffer scale immediately.
                             match platform.create_overlay(primary.id) {
-                                Ok(o) => overlay = o,
+                                Ok(o) => replace_overlay(
+                                    &mut overlay,
+                                    o,
+                                    OverlayPointerMemory {
+                                        system_pointer_visible: &mut system_pointer_visible,
+                                        pointing_hand_cursor: &mut pointing_hand_cursor,
+                                    },
+                                ),
                                 Err(e) => log::warn!("overlay rebuild failed: {e:#}"),
                             }
                         } else {
