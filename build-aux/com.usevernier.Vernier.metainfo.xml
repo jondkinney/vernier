@@ -37,6 +37,15 @@
        Version history section on the listing page; the latest
        release is the only one strictly required. -->
   <releases>
+    <release version="0.5.3" date="2026-12-07">
+      <description>
+        <p>Fixed:</p>
+        <ul>
+          <li>register the toggle hotkey on Hyprland 0.57 with a Lua config</li>
+          <li>open the capture session on demand, not at startup</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.2" date="2026-09-05">
       <description>
         <p>Fixed:</p>
