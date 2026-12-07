@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3](https://github.com/jondkinney/vernier/compare/v0.5.2...v0.5.3) - 2026-12-07
+
+### Fixed
+
+- *(hyprland)* register the toggle hotkey on Hyprland 0.57 with a Lua config
+- *(screencast)* open the capture session on demand, not at startup
+
 ## [0.5.2](https://github.com/jondkinney/vernier/compare/v0.5.1...v0.5.2) - 2026-09-05
 
 ### Fixed
