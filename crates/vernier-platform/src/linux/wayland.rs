@@ -528,6 +528,69 @@ pub(crate) enum SystemPointerKind {
     Default,
 }
 
+/// The modifier keys the app has been told are down.
+///
+/// The app follows Shift, Control, Alt, and Super by their press and release
+/// events. A release only reaches the surface that has the keyboard, so a
+/// modifier still down when the overlay gives the keyboard up is never seen
+/// coming back up. The toggle shortcut pressed to leave measuring is exactly
+/// that, and so is a clear-and-exit chord. The app then goes on believing the
+/// key held: a stuck Alt hides the pointer inside every held rectangle, and
+/// any stuck modifier turns each later shortcut into a different chord (Esc
+/// into Ctrl+Shift+Alt+Super+Esc), so none of them fires.
+///
+/// A release can also arrive under another name: with Shift down, the Alt key
+/// is Meta on the common layouts, so Alt pressed first and released second
+/// comes up as Meta, which the app does not follow.
+///
+/// This keeps the account, so that losing the keyboard, or the compositor
+/// saying a modifier is no longer down, can be reported to the app as the
+/// releases it will not otherwise get. It only ever reports releases: a
+/// modifier the app does not know is down is left for its own press.
+#[derive(Debug, Default)]
+struct HeldModifiers(Vec<u32>);
+
+impl HeldModifiers {
+    /// Shift, Control, Alt, and Super, left and right: the keys the app
+    /// tracks by keysym.
+    fn is_modifier(keysym: u32) -> bool {
+        matches!(keysym, 0xffe1..=0xffe4 | 0xffe9..=0xffec)
+    }
+
+    fn pressed(&mut self, keysym: u32) {
+        if Self::is_modifier(keysym) && !self.0.contains(&keysym) {
+            self.0.push(keysym);
+        }
+    }
+
+    fn released(&mut self, keysym: u32) {
+        self.0.retain(|held| *held != keysym);
+    }
+
+    /// The keyboard is gone: every modifier that was down, now forgotten, for
+    /// the caller to report as released.
+    fn keyboard_lost(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.0)
+    }
+
+    /// The compositor's own word on which modifiers are down. Those counted
+    /// here that it no longer has, now forgotten, for the caller to report as
+    /// released.
+    fn no_longer_down(&mut self, shift: bool, ctrl: bool, alt: bool, logo: bool) -> Vec<u32> {
+        let still_down = |keysym: u32| match keysym {
+            0xffe1 | 0xffe2 => shift,
+            0xffe3 | 0xffe4 => ctrl,
+            0xffe9 | 0xffea => alt,
+            _ => logo,
+        };
+        let (kept, gone) = std::mem::take(&mut self.0)
+            .into_iter()
+            .partition(|keysym| still_down(*keysym));
+        self.0 = kept;
+        gone
+    }
+}
+
 struct WaylandOverlay {
     key: OverlayKey,
     monitor: MonitorId,
@@ -663,6 +726,8 @@ struct WaylandState {
     /// Per-overlay desired system-pointer state. Updated by main.rs;
     /// applied to the latest pointer Enter serial.
     overlay_pointer_kind: HashMap<OverlayKey, SystemPointerKind>,
+    /// Modifiers the app believes down; see [`HeldModifiers`].
+    held_modifiers: HeldModifiers,
 
     overlays: HashMap<OverlayKey, OverlayInst>,
     next_overlay_id: u64,
@@ -840,6 +905,7 @@ fn run_event_loop(
         pointer_shape_devices: HashMap::new(),
         last_pointer_enter: None,
         overlay_pointer_kind: HashMap::new(),
+        held_modifiers: HeldModifiers::default(),
         overlays: HashMap::new(),
         next_overlay_id: 1,
         monitors_pub,
@@ -929,6 +995,9 @@ impl WaylandState {
             }
             Cmd::OverlayDestroy(key) => {
                 if let Some(inst) = self.overlays.remove(&key) {
+                    if inst.input_capturing {
+                        self.report_modifiers_released(inst.monitor);
+                    }
                     let _ = self
                         .events_tx
                         .send(PlatformEvent::OverlayClosed(inst.monitor));
@@ -1147,6 +1216,31 @@ impl WaylandState {
                 .set_keyboard_interactivity(KeyboardInteractivity::None);
         }
         inst.layer.commit();
+        let monitor = inst.monitor;
+        if !capturing {
+            // The keyboard goes with it. Whatever is still down (the toggle
+            // shortcut's own modifiers, as a rule) comes up unseen.
+            self.report_modifiers_released(monitor);
+        }
+    }
+
+    /// Tell the app that every modifier it believes down has come up. For
+    /// each way the overlay stops having the keyboard; see [`HeldModifiers`].
+    fn report_modifiers_released(&mut self, monitor: MonitorId) {
+        let released = self.held_modifiers.keyboard_lost();
+        self.send_modifier_releases(monitor, released);
+    }
+
+    fn send_modifier_releases(&self, monitor: MonitorId, keysyms: Vec<u32>) {
+        for keysym in keysyms {
+            log::debug!("modifier 0x{keysym:x} came up unseen: reporting its release");
+            let _ = self.events_tx.send(PlatformEvent::KeyboardKey {
+                monitor,
+                keysym,
+                pressed: false,
+                is_repeat: false,
+            });
+        }
     }
 
     /// Lookup the monitor of the first known overlay. Used to attribute
@@ -1668,6 +1762,9 @@ impl LayerShellHandler for WaylandState {
             .map(|(k, _)| *k);
         if let Some(k) = key {
             if let Some(inst) = self.overlays.remove(&k) {
+                if inst.input_capturing {
+                    self.report_modifiers_released(inst.monitor);
+                }
                 let _ = self
                     .events_tx
                     .send(PlatformEvent::OverlayClosed(inst.monitor));
@@ -1732,6 +1829,11 @@ impl KeyboardHandler for WaylandState {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        // Focus taken by the compositor (another exclusive layer, a lock
+        // screen) rather than given up by us.
+        if let Some(monitor) = self.first_overlay_monitor() {
+            self.report_modifiers_released(monitor);
+        }
     }
     fn press_key(
         &mut self,
@@ -1743,6 +1845,7 @@ impl KeyboardHandler for WaylandState {
     ) {
         let monitor = self.first_overlay_monitor();
         if let Some(monitor) = monitor {
+            self.held_modifiers.pressed(event.keysym.raw());
             let _ = self.events_tx.send(PlatformEvent::KeyboardKey {
                 monitor,
                 keysym: event.keysym.raw(),
@@ -1759,6 +1862,7 @@ impl KeyboardHandler for WaylandState {
         _: u32,
         event: KeyEvent,
     ) {
+        self.held_modifiers.released(event.keysym.raw());
         let monitor = self.first_overlay_monitor();
         if let Some(monitor) = monitor {
             let _ = self.events_tx.send(PlatformEvent::KeyboardKey {
@@ -1798,10 +1902,23 @@ impl KeyboardHandler for WaylandState {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: Modifiers,
+        modifiers: Modifiers,
         _: RawModifiers,
         _: u32,
     ) {
+        // Sent after each key event that changes the state, and when the
+        // keyboard arrives. A modifier the app has down that the compositor
+        // does not was released under another keysym, or before we had the
+        // keyboard back.
+        let gone = self.held_modifiers.no_longer_down(
+            modifiers.shift,
+            modifiers.ctrl,
+            modifiers.alt,
+            modifiers.logo,
+        );
+        if let Some(monitor) = self.first_overlay_monitor() {
+            self.send_modifier_releases(monitor, gone);
+        }
     }
     fn update_repeat_info(
         &mut self,
@@ -2170,6 +2287,78 @@ fn video_format_to_pixel_format(
         _other => Err(PlatformError::Unsupported {
             what: "unrecognized PipeWire video format",
         }),
+    }
+}
+
+#[cfg(test)]
+mod held_modifier_tests {
+    use super::*;
+
+    const CTRL_L: u32 = 0xffe3;
+    const SHIFT_L: u32 = 0xffe1;
+    const ALT_L: u32 = 0xffe9;
+    const SUPER_L: u32 = 0xffeb;
+    const KEY_V: u32 = 0x76;
+
+    #[test]
+    fn modifiers_down_when_the_keyboard_goes_are_reported_released() {
+        // Ctrl+Shift+Alt+Super+V pressed on the overlay to leave measuring:
+        // the shortcut fires, the overlay gives the keyboard up, and the
+        // four releases go to whatever has it next.
+        let mut held = HeldModifiers::default();
+        for keysym in [CTRL_L, SHIFT_L, ALT_L, SUPER_L, KEY_V] {
+            held.pressed(keysym);
+        }
+        assert_eq!(held.keyboard_lost(), [CTRL_L, SHIFT_L, ALT_L, SUPER_L]);
+        // Told once: a second loss (our own give-up, then the compositor's
+        // leave) has nothing more to say.
+        assert!(held.keyboard_lost().is_empty());
+    }
+
+    #[test]
+    fn a_modifier_released_in_time_is_not_reported_again() {
+        let mut held = HeldModifiers::default();
+        held.pressed(CTRL_L);
+        held.pressed(ALT_L);
+        held.pressed(ALT_L);
+        held.released(CTRL_L);
+        assert_eq!(held.keyboard_lost(), [ALT_L]);
+    }
+
+    #[test]
+    fn a_release_under_another_keysym_is_caught_by_the_compositors_account() {
+        // Alt, then Shift; Alt let go while Shift is still down comes up as
+        // Meta, which is not followed. The compositor then says Alt is up.
+        const META_L: u32 = 0xffe7;
+        let mut held = HeldModifiers::default();
+        held.pressed(ALT_L);
+        held.pressed(SHIFT_L);
+        assert!(held.no_longer_down(true, false, true, false).is_empty());
+        held.released(META_L);
+        assert_eq!(held.no_longer_down(true, false, false, false), [ALT_L]);
+        // Shift is still down, and stays counted.
+        assert_eq!(held.keyboard_lost(), [SHIFT_L]);
+    }
+
+    #[test]
+    fn the_compositors_account_never_adds_a_modifier() {
+        let mut held = HeldModifiers::default();
+        assert!(held.no_longer_down(true, true, true, true).is_empty());
+        assert!(held.keyboard_lost().is_empty());
+    }
+
+    #[test]
+    fn only_the_keys_the_app_tracks_count() {
+        for keysym in 0xffe1..=0xffe4 {
+            assert!(HeldModifiers::is_modifier(keysym), "{keysym:#x}");
+        }
+        for keysym in 0xffe9..=0xffec {
+            assert!(HeldModifiers::is_modifier(keysym), "{keysym:#x}");
+        }
+        // Caps Lock, Meta, Escape, a letter.
+        for keysym in [0xffe5, 0xffe7, 0xff1b, KEY_V] {
+            assert!(!HeldModifiers::is_modifier(keysym), "{keysym:#x}");
+        }
     }
 }
 
