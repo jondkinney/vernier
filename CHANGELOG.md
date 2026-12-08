@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4](https://github.com/jondkinney/vernier/compare/v0.5.3...v0.5.4) - 2026-12-08
+
+### Fixed
+
+- *(overlay)* show the pointer inside held areas on a new overlay
+- *(overlay)* measure on the screen the pointer is on
+- *(input)* let go of modifiers the overlay never saw released
+
 ## [0.5.3](https://github.com/jondkinney/vernier/compare/v0.5.2...v0.5.3) - 2026-12-07
 
 ### Fixed
