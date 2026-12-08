@@ -37,6 +37,16 @@
        Version history section on the listing page; the latest
        release is the only one strictly required. -->
   <releases>
+    <release version="0.5.4" date="2026-12-08">
+      <description>
+        <p>Fixed:</p>
+        <ul>
+          <li>show the pointer inside held areas on a new overlay</li>
+          <li>measure on the screen the pointer is on</li>
+          <li>let go of modifiers the overlay never saw released</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.3" date="2026-12-07">
       <description>
         <p>Fixed:</p>
