@@ -189,6 +189,21 @@ impl WaylandPlatform {
             .map_err(|e| PlatformError::Other(anyhow::anyhow!("event loop send: {e}")))
     }
 
+    /// The screen share's newest frame of `monitor`, or `None` when the
+    /// share cannot be shown to cover that monitor and it has to be captured
+    /// directly instead.
+    fn screencast_frame(
+        &self,
+        monitor: MonitorId,
+    ) -> Result<Option<super::screencast::CapturedFrame>> {
+        let monitors = self.monitors.lock().unwrap().clone();
+        match screencast_target(&monitors, monitor)? {
+            // One output: the share can only be of it.
+            None => self.screencast.latest_frame().map(Some),
+            Some(output) => self.screencast.latest_frame_of(output),
+        }
+    }
+
     fn native_frame_from_capture(
         &self,
         monitor: MonitorId,
@@ -290,6 +305,32 @@ fn expected_grim_dimensions(monitor: &MonitorInfo) -> Result<(u32, u32)> {
     ))
 }
 
+/// What the screen share's stream for `monitor` must look like, or `None`
+/// when `monitor` is the only output and no stream needs telling apart.
+fn screencast_target(
+    monitors: &[MonitorInfo],
+    monitor: MonitorId,
+) -> Result<Option<super::screencast::OutputMatch>> {
+    if monitors.len() < 2 {
+        return Ok(None);
+    }
+    let info = monitors
+        .iter()
+        .find(|candidate| candidate.id == monitor)
+        .ok_or(PlatformError::MonitorNotFound(monitor))?;
+    let pixels = expected_grim_dimensions(info)?;
+    let size_is_shared = monitors
+        .iter()
+        .filter(|other| other.id != monitor)
+        // An output whose size cannot be worked out might be the same size.
+        .any(|other| expected_grim_dimensions(other).map_or(true, |size| size == pixels));
+    Ok(Some(super::screencast::OutputMatch {
+        position: (info.bounds.x, info.bounds.y),
+        pixels,
+        size_is_shared,
+    }))
+}
+
 fn validate_grim_dimensions(frame: &NativeFrame, monitor: &MonitorInfo) -> Result<()> {
     let (expected_width, expected_height) = expected_grim_dimensions(monitor)?;
     if frame.width != expected_width || frame.height != expected_height {
@@ -344,13 +385,20 @@ impl Platform for WaylandPlatform {
         Ok(self.monitors.lock().unwrap().clone())
     }
 
+    fn pointer_monitor(&self) -> Result<Option<MonitorId>> {
+        let monitors = self.monitors.lock().unwrap().clone();
+        Ok(super::pointer_output::pointer_monitor(&monitors))
+    }
+
     fn focused_app(&self) -> Result<Option<AppIdentity>> {
         Ok(None)
     }
 
     fn capture_screen_native(&self, monitor: MonitorId) -> Result<NativeFrame> {
-        let captured = self.screencast.latest_frame()?;
-        self.native_frame_from_capture(monitor, captured)
+        match self.screencast_frame(monitor)? {
+            Some(captured) => self.native_frame_from_capture(monitor, captured),
+            None => self.capture_screen_native_synchronous(monitor),
+        }
     }
 
     fn capture_screen_native_synchronous(&self, monitor: MonitorId) -> Result<NativeFrame> {
@@ -367,7 +415,11 @@ impl Platform for WaylandPlatform {
     }
 
     fn capture_screen(&self, monitor: MonitorId) -> Result<Frame> {
-        let captured = self.screencast.latest_frame()?;
+        let Some(captured) = self.screencast_frame(monitor)? else {
+            return self
+                .capture_screen_native_synchronous(monitor)?
+                .to_rgba_frame();
+        };
         let pixels = to_rgba8(
             &captured.pixels,
             captured.stride,
@@ -474,6 +526,69 @@ enum Cmd {
 pub(crate) enum SystemPointerKind {
     Hidden,
     Default,
+}
+
+/// The modifier keys the app has been told are down.
+///
+/// The app follows Shift, Control, Alt, and Super by their press and release
+/// events. A release only reaches the surface that has the keyboard, so a
+/// modifier still down when the overlay gives the keyboard up is never seen
+/// coming back up. The toggle shortcut pressed to leave measuring is exactly
+/// that, and so is a clear-and-exit chord. The app then goes on believing the
+/// key held: a stuck Alt hides the pointer inside every held rectangle, and
+/// any stuck modifier turns each later shortcut into a different chord (Esc
+/// into Ctrl+Shift+Alt+Super+Esc), so none of them fires.
+///
+/// A release can also arrive under another name: with Shift down, the Alt key
+/// is Meta on the common layouts, so Alt pressed first and released second
+/// comes up as Meta, which the app does not follow.
+///
+/// This keeps the account, so that losing the keyboard, or the compositor
+/// saying a modifier is no longer down, can be reported to the app as the
+/// releases it will not otherwise get. It only ever reports releases: a
+/// modifier the app does not know is down is left for its own press.
+#[derive(Debug, Default)]
+struct HeldModifiers(Vec<u32>);
+
+impl HeldModifiers {
+    /// Shift, Control, Alt, and Super, left and right: the keys the app
+    /// tracks by keysym.
+    fn is_modifier(keysym: u32) -> bool {
+        matches!(keysym, 0xffe1..=0xffe4 | 0xffe9..=0xffec)
+    }
+
+    fn pressed(&mut self, keysym: u32) {
+        if Self::is_modifier(keysym) && !self.0.contains(&keysym) {
+            self.0.push(keysym);
+        }
+    }
+
+    fn released(&mut self, keysym: u32) {
+        self.0.retain(|held| *held != keysym);
+    }
+
+    /// The keyboard is gone: every modifier that was down, now forgotten, for
+    /// the caller to report as released.
+    fn keyboard_lost(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.0)
+    }
+
+    /// The compositor's own word on which modifiers are down. Those counted
+    /// here that it no longer has, now forgotten, for the caller to report as
+    /// released.
+    fn no_longer_down(&mut self, shift: bool, ctrl: bool, alt: bool, logo: bool) -> Vec<u32> {
+        let still_down = |keysym: u32| match keysym {
+            0xffe1 | 0xffe2 => shift,
+            0xffe3 | 0xffe4 => ctrl,
+            0xffe9 | 0xffea => alt,
+            _ => logo,
+        };
+        let (kept, gone) = std::mem::take(&mut self.0)
+            .into_iter()
+            .partition(|keysym| still_down(*keysym));
+        self.0 = kept;
+        gone
+    }
 }
 
 struct WaylandOverlay {
@@ -611,6 +726,8 @@ struct WaylandState {
     /// Per-overlay desired system-pointer state. Updated by main.rs;
     /// applied to the latest pointer Enter serial.
     overlay_pointer_kind: HashMap<OverlayKey, SystemPointerKind>,
+    /// Modifiers the app believes down; see [`HeldModifiers`].
+    held_modifiers: HeldModifiers,
 
     overlays: HashMap<OverlayKey, OverlayInst>,
     next_overlay_id: u64,
@@ -788,6 +905,7 @@ fn run_event_loop(
         pointer_shape_devices: HashMap::new(),
         last_pointer_enter: None,
         overlay_pointer_kind: HashMap::new(),
+        held_modifiers: HeldModifiers::default(),
         overlays: HashMap::new(),
         next_overlay_id: 1,
         monitors_pub,
@@ -877,6 +995,9 @@ impl WaylandState {
             }
             Cmd::OverlayDestroy(key) => {
                 if let Some(inst) = self.overlays.remove(&key) {
+                    if inst.input_capturing {
+                        self.report_modifiers_released(inst.monitor);
+                    }
                     let _ = self
                         .events_tx
                         .send(PlatformEvent::OverlayClosed(inst.monitor));
@@ -1095,6 +1216,31 @@ impl WaylandState {
                 .set_keyboard_interactivity(KeyboardInteractivity::None);
         }
         inst.layer.commit();
+        let monitor = inst.monitor;
+        if !capturing {
+            // The keyboard goes with it. Whatever is still down (the toggle
+            // shortcut's own modifiers, as a rule) comes up unseen.
+            self.report_modifiers_released(monitor);
+        }
+    }
+
+    /// Tell the app that every modifier it believes down has come up. For
+    /// each way the overlay stops having the keyboard; see [`HeldModifiers`].
+    fn report_modifiers_released(&mut self, monitor: MonitorId) {
+        let released = self.held_modifiers.keyboard_lost();
+        self.send_modifier_releases(monitor, released);
+    }
+
+    fn send_modifier_releases(&self, monitor: MonitorId, keysyms: Vec<u32>) {
+        for keysym in keysyms {
+            log::debug!("modifier 0x{keysym:x} came up unseen: reporting its release");
+            let _ = self.events_tx.send(PlatformEvent::KeyboardKey {
+                monitor,
+                keysym,
+                pressed: false,
+                is_repeat: false,
+            });
+        }
     }
 
     /// Lookup the monitor of the first known overlay. Used to attribute
@@ -1129,6 +1275,7 @@ impl WaylandState {
     }
 
     fn set_overlay_system_pointer(&mut self, key: OverlayKey, kind: SystemPointerKind) {
+        log::debug!("system pointer over overlay {key:?}: {kind:?}");
         self.overlay_pointer_kind.insert(key, kind);
         if let Some((pointer, serial)) = self.last_pointer_enter.clone() {
             self.apply_pointer_kind(&pointer, serial, kind);
@@ -1496,6 +1643,9 @@ impl PointerHandler for WaylandState {
                     } else {
                         SystemPointerKind::Default
                     });
+                log::debug!(
+                    "pointer entered overlay {overlay_key:?} (capturing={capturing}): system pointer {kind:?}"
+                );
                 self.apply_pointer_kind(pointer, serial, kind);
             }
             let (x, y) = ev.position;
@@ -1612,6 +1762,9 @@ impl LayerShellHandler for WaylandState {
             .map(|(k, _)| *k);
         if let Some(k) = key {
             if let Some(inst) = self.overlays.remove(&k) {
+                if inst.input_capturing {
+                    self.report_modifiers_released(inst.monitor);
+                }
                 let _ = self
                     .events_tx
                     .send(PlatformEvent::OverlayClosed(inst.monitor));
@@ -1676,6 +1829,11 @@ impl KeyboardHandler for WaylandState {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        // Focus taken by the compositor (another exclusive layer, a lock
+        // screen) rather than given up by us.
+        if let Some(monitor) = self.first_overlay_monitor() {
+            self.report_modifiers_released(monitor);
+        }
     }
     fn press_key(
         &mut self,
@@ -1687,6 +1845,7 @@ impl KeyboardHandler for WaylandState {
     ) {
         let monitor = self.first_overlay_monitor();
         if let Some(monitor) = monitor {
+            self.held_modifiers.pressed(event.keysym.raw());
             let _ = self.events_tx.send(PlatformEvent::KeyboardKey {
                 monitor,
                 keysym: event.keysym.raw(),
@@ -1703,6 +1862,7 @@ impl KeyboardHandler for WaylandState {
         _: u32,
         event: KeyEvent,
     ) {
+        self.held_modifiers.released(event.keysym.raw());
         let monitor = self.first_overlay_monitor();
         if let Some(monitor) = monitor {
             let _ = self.events_tx.send(PlatformEvent::KeyboardKey {
@@ -1742,10 +1902,23 @@ impl KeyboardHandler for WaylandState {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: Modifiers,
+        modifiers: Modifiers,
         _: RawModifiers,
         _: u32,
     ) {
+        // Sent after each key event that changes the state, and when the
+        // keyboard arrives. A modifier the app has down that the compositor
+        // does not was released under another keysym, or before we had the
+        // keyboard back.
+        let gone = self.held_modifiers.no_longer_down(
+            modifiers.shift,
+            modifiers.ctrl,
+            modifiers.alt,
+            modifiers.logo,
+        );
+        if let Some(monitor) = self.first_overlay_monitor() {
+            self.send_modifier_releases(monitor, gone);
+        }
     }
     fn update_repeat_info(
         &mut self,
@@ -2118,6 +2291,78 @@ fn video_format_to_pixel_format(
 }
 
 #[cfg(test)]
+mod held_modifier_tests {
+    use super::*;
+
+    const CTRL_L: u32 = 0xffe3;
+    const SHIFT_L: u32 = 0xffe1;
+    const ALT_L: u32 = 0xffe9;
+    const SUPER_L: u32 = 0xffeb;
+    const KEY_V: u32 = 0x76;
+
+    #[test]
+    fn modifiers_down_when_the_keyboard_goes_are_reported_released() {
+        // Ctrl+Shift+Alt+Super+V pressed on the overlay to leave measuring:
+        // the shortcut fires, the overlay gives the keyboard up, and the
+        // four releases go to whatever has it next.
+        let mut held = HeldModifiers::default();
+        for keysym in [CTRL_L, SHIFT_L, ALT_L, SUPER_L, KEY_V] {
+            held.pressed(keysym);
+        }
+        assert_eq!(held.keyboard_lost(), [CTRL_L, SHIFT_L, ALT_L, SUPER_L]);
+        // Told once: a second loss (our own give-up, then the compositor's
+        // leave) has nothing more to say.
+        assert!(held.keyboard_lost().is_empty());
+    }
+
+    #[test]
+    fn a_modifier_released_in_time_is_not_reported_again() {
+        let mut held = HeldModifiers::default();
+        held.pressed(CTRL_L);
+        held.pressed(ALT_L);
+        held.pressed(ALT_L);
+        held.released(CTRL_L);
+        assert_eq!(held.keyboard_lost(), [ALT_L]);
+    }
+
+    #[test]
+    fn a_release_under_another_keysym_is_caught_by_the_compositors_account() {
+        // Alt, then Shift; Alt let go while Shift is still down comes up as
+        // Meta, which is not followed. The compositor then says Alt is up.
+        const META_L: u32 = 0xffe7;
+        let mut held = HeldModifiers::default();
+        held.pressed(ALT_L);
+        held.pressed(SHIFT_L);
+        assert!(held.no_longer_down(true, false, true, false).is_empty());
+        held.released(META_L);
+        assert_eq!(held.no_longer_down(true, false, false, false), [ALT_L]);
+        // Shift is still down, and stays counted.
+        assert_eq!(held.keyboard_lost(), [SHIFT_L]);
+    }
+
+    #[test]
+    fn the_compositors_account_never_adds_a_modifier() {
+        let mut held = HeldModifiers::default();
+        assert!(held.no_longer_down(true, true, true, true).is_empty());
+        assert!(held.keyboard_lost().is_empty());
+    }
+
+    #[test]
+    fn only_the_keys_the_app_tracks_count() {
+        for keysym in 0xffe1..=0xffe4 {
+            assert!(HeldModifiers::is_modifier(keysym), "{keysym:#x}");
+        }
+        for keysym in 0xffe9..=0xffec {
+            assert!(HeldModifiers::is_modifier(keysym), "{keysym:#x}");
+        }
+        // Caps Lock, Meta, Escape, a letter.
+        for keysym in [0xffe5, 0xffe7, 0xff1b, KEY_V] {
+            assert!(!HeldModifiers::is_modifier(keysym), "{keysym:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod monitor_scale_tests {
     use super::*;
 
@@ -2233,6 +2478,51 @@ mod synchronous_capture_tests {
             scale_factor,
             is_primary: true,
         }
+    }
+
+    #[test]
+    fn screencast_target_describes_one_of_several_monitors() {
+        let main = monitor(Rect::new(0, 0, 3072, 1728), 2.0);
+        let strip = MonitorInfo {
+            id: MonitorId(2),
+            name: "DP-6".to_owned(),
+            bounds: Rect::new(836, 1728, 1280, 360),
+            scale_factor: 2.0,
+            is_primary: false,
+        };
+        // A lone monitor needs no telling apart.
+        assert_eq!(
+            screencast_target(std::slice::from_ref(&main), MonitorId(1)).unwrap(),
+            None
+        );
+
+        let both = [main.clone(), strip.clone()];
+        assert_eq!(
+            screencast_target(&both, MonitorId(2)).unwrap(),
+            Some(crate::linux::screencast::OutputMatch {
+                position: (836, 1728),
+                pixels: (2560, 720),
+                size_is_shared: false,
+            })
+        );
+        assert!(matches!(
+            screencast_target(&both, MonitorId(9)),
+            Err(PlatformError::MonitorNotFound(MonitorId(9)))
+        ));
+
+        // A second monitor of the same pixel size, at a different scale.
+        let twin = MonitorInfo {
+            id: MonitorId(3),
+            name: "DP-7".to_owned(),
+            bounds: Rect::new(3072, 0, 6144, 3456),
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let target = screencast_target(&[main, strip, twin], MonitorId(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.pixels, (6144, 3456));
+        assert!(target.size_is_shared);
     }
 
     #[test]

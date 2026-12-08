@@ -310,6 +310,13 @@ pub trait Platform: Send + Sync {
     /// All connected monitors.
     fn monitors(&self) -> Result<Vec<MonitorInfo>>;
 
+    /// The monitor the pointer is on right now, when the platform can tell
+    /// without a surface of its own under the pointer. `Ok(None)` means it
+    /// cannot: the caller keeps the monitor it is already using.
+    fn pointer_monitor(&self) -> Result<Option<MonitorId>> {
+        Ok(None)
+    }
+
     /// The currently focused application, if known.
     fn focused_app(&self) -> Result<Option<AppIdentity>>;
 
